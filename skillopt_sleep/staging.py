@@ -106,9 +106,11 @@ def write_staging(
     out = os.path.join(staging_root(project), _ts_dir())
     os.makedirs(out, exist_ok=True)
 
+    memory_proposal_filename = f"proposed_{os.path.basename(live_memory_path)}"
     manifest = {
         "live_skill_path": live_skill_path,
         "live_memory_path": live_memory_path,
+        "memory_proposal_filename": memory_proposal_filename,
         "has_skill": proposed_skill is not None,
         "has_memory": proposed_memory is not None,
         "accepted": report.accepted,
@@ -117,7 +119,7 @@ def write_staging(
         with open(os.path.join(out, "proposed_SKILL.md"), "w", encoding="utf-8") as f:
             f.write(proposed_skill)
     if proposed_memory is not None:
-        with open(os.path.join(out, "proposed_CLAUDE.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join(out, memory_proposal_filename), "w", encoding="utf-8") as f:
             f.write(proposed_memory)
     with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report.to_dict(), f, ensure_ascii=False, indent=2)
@@ -154,6 +156,7 @@ def adopt(staging_dir: str) -> List[str]:
         live = manifest["live_memory_path"]
         os.makedirs(os.path.dirname(live), exist_ok=True)
         _backup(live, backup_dir)
-        shutil.copy2(os.path.join(staging_dir, "proposed_CLAUDE.md"), live)
+        proposal = manifest.get("memory_proposal_filename", "proposed_CLAUDE.md")
+        shutil.copy2(os.path.join(staging_dir, proposal), live)
         updated.append(live)
     return updated

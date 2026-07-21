@@ -20,7 +20,7 @@ from skillopt_sleep.experiments.personas import programmer_persona, researcher_p
 from skillopt_sleep.harvest import _detect_feedback, _is_meta_prompt, digest_transcript
 from skillopt_sleep.memory import apply_edits, current_learned_lines, extract_learned, set_learned
 from skillopt_sleep.mine import assign_splits, filter_tasks_for_target, heuristic_mine, mine
-from skillopt_sleep.staging import adopt
+from skillopt_sleep.staging import adopt, write_staging
 from skillopt_sleep.types import EditRecord, SessionDigest, SleepReport, TaskRecord
 
 
@@ -936,6 +936,61 @@ class TestToolLoop(unittest.TestCase):
         r1 = replay_one(be, task, learned, "")
         self.assertEqual(r1.hard, 1.0)
         self.assertEqual(r1.tools_called, ["search"])
+
+
+class TestMemoryTarget(unittest.TestCase):
+    def test_config_and_cli_memory_path_resolution(self):
+        from skillopt_sleep.__main__ import _cfg_from_args
+
+        with tempfile.TemporaryDirectory() as project:
+            cfg = load_config(invoked_project=project)
+            self.assertEqual(cfg.managed_memory_path(), os.path.join(project, "CLAUDE.md"))
+            home_cfg = load_config(invoked_project=project, memory_path="~/AGENTS.md")
+            self.assertEqual(home_cfg.managed_memory_path(), os.path.expanduser("~/AGENTS.md"))
+
+            args = type("Args", (), {"project": project, "scope": "", "backend": "",
+                                     "model": "", "memory_path": "docs/AGENTS.md"})()
+            cfg = _cfg_from_args(args)
+            self.assertEqual(cfg.managed_memory_path(), os.path.join(project, "docs/AGENTS.md"))
+
+    def test_agents_staging_adopt_and_backup(self):
+        with tempfile.TemporaryDirectory() as project:
+            live = os.path.join(project, "AGENTS.md")
+            with open(live, "w", encoding="utf-8") as f:
+                f.write("old")
+            report = SleepReport(night=1, project=project, accepted=True)
+            staged = write_staging(project, report=report, proposed_skill=None,
+                                    proposed_memory="new", live_skill_path="",
+                                    live_memory_path=live, report_md="report")
+
+            with open(os.path.join(staged, "manifest.json"), encoding="utf-8") as f:
+                manifest = json.load(f)
+            self.assertEqual(manifest["memory_proposal_filename"], "proposed_AGENTS.md")
+            self.assertTrue(os.path.exists(os.path.join(staged, "proposed_AGENTS.md")))
+            self.assertEqual(adopt(staged), [live])
+            with open(live, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "new")
+            with open(os.path.join(staged, "backup", "AGENTS.md"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "old")
+
+    def test_default_and_legacy_manifest_use_proposed_claude(self):
+        with tempfile.TemporaryDirectory() as project:
+            live = os.path.join(project, "CLAUDE.md")
+            report = SleepReport(night=1, project=project, accepted=True)
+            staged = write_staging(project, report=report, proposed_skill=None,
+                                    proposed_memory="default", live_skill_path="",
+                                    live_memory_path=live, report_md="report")
+            self.assertTrue(os.path.exists(os.path.join(staged, "proposed_CLAUDE.md")))
+            manifest_path = os.path.join(staged, "manifest.json")
+            with open(manifest_path, encoding="utf-8") as f:
+                manifest = json.load(f)
+            manifest.pop("memory_proposal_filename")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+
+            self.assertEqual(adopt(staged), [live])
+            with open(live, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "default")
 
 
 class TestFullCycleAndAdopt(unittest.TestCase):

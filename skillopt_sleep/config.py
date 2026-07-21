@@ -51,7 +51,8 @@ DEFAULTS: Dict[str, Any] = {
     "dream_rollouts": 1,          # >1 => multi-rollout contrastive reflection per task
     "dream_factor": 0,            # >0 => add N synthetic variants of each task to the dream
     "recall_k": 0,                # >0 => recall the K most-similar past tasks into the dream
-    "evolve_memory": True,        # consolidate CLAUDE.md
+    "evolve_memory": True,        # consolidate the managed memory document
+    "memory_path": "CLAUDE.md",  # memory target, relative to invoked project
     "evolve_skill": True,         # consolidate the managed SKILL.md
     "llm_mine": True,             # use the backend to mine checkable tasks (real backends)
     "target_skill_path": "",      # explicit SKILL.md target for repo-scoped agents
@@ -117,6 +118,13 @@ class SleepConfig:
     @property
     def skills_dir(self) -> str:
         return os.path.join(self.data["claude_home"], "skills")
+
+    def managed_memory_path(self) -> str:
+        target = os.path.expanduser(str(self.data.get("memory_path") or "CLAUDE.md"))
+        if not os.path.isabs(target):
+            base = self.data.get("invoked_project") or os.getcwd()
+            target = os.path.join(base, target)
+        return os.path.abspath(target)
 
     def managed_skill_path(self) -> str:
         target = self.data.get("target_skill_path") or ""

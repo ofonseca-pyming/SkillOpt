@@ -124,7 +124,7 @@ def run_sleep_cycle(
     _progress(cfg, f"night {night}: project={project} backend={backend.name}")
 
     # ── live skill/memory docs ───────────────────────────────────────────
-    live_memory_path = os.path.join(project, "CLAUDE.md")
+    live_memory_path = cfg.managed_memory_path()
     live_skill_path = cfg.managed_skill_path()
     _progress(cfg, f"live skill: {live_skill_path}")
     raw_skill = _read(live_skill_path)

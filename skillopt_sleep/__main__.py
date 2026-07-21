@@ -12,6 +12,7 @@ Common flags:
     --max-sessions N    cap transcript sessions per run
     --max-tasks N       cap mined tasks per run
     --target-skill-path PATH explicit live SKILL.md to stage/adopt
+    --memory-path PATH   live memory document to stage/adopt
     --tasks-file PATH   reviewed TaskRecord JSON file to replay instead of harvesting
     --backend mock|claude|codex|copilot|handoff
     --source claude|codex|auto
@@ -88,6 +89,8 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                    help="cap mined tasks for this run")
     p.add_argument("--target-skill-path", default="",
                    help="explicit live SKILL.md path to evolve/stage/adopt")
+    p.add_argument("--memory-path", default="",
+                   help="live memory path to evolve/stage/adopt (default: CLAUDE.md)")
     p.add_argument("--tasks-file", default="",
                    help="reviewed TaskRecord JSON file to replay instead of harvesting")
     p.add_argument("--progress", action="store_true",
@@ -138,6 +141,8 @@ def _cfg_from_args(args, task_meta: Dict[str, Any] | None = None) -> Any:
         if args.project and not os.path.isabs(path):
             path = os.path.join(os.path.abspath(args.project), path)
         overrides["target_skill_path"] = os.path.abspath(path)
+    if getattr(args, "memory_path", ""):
+        overrides["memory_path"] = args.memory_path
     if getattr(args, "progress", False):
         overrides["progress"] = True
     if getattr(args, "auto_adopt", False):
