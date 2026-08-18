@@ -47,6 +47,11 @@ class Backend:
     name = "base"
     # Optional user preferences (free text) injected into reflect as a prior.
     preferences: str = ""
+    # Optional per-night evidence log (skillopt_sleep.evidence.EvidenceLog).
+    # Attached by the cycle; None => no observability overhead. The phase tag
+    # labels which consolidation step subsequent replay calls belong to.
+    evidence = None
+    evidence_phase: str = ""
 
     def attempt(self, task: TaskRecord, skill: str, memory: str,
                 sample_id: int = 0) -> str:
@@ -330,11 +335,23 @@ class CliBackend(Backend):
         raise NotImplementedError
 
     def _cached_call(self, key: str, prompt: str, *, max_tokens: int = 1024) -> str:
+        kind = key.split(":", 1)[0]
+        ev = getattr(self, "evidence", None)
         if key in self._cache:
+            # cache hits log key-only (the full text is on the original miss event)
+            if ev is not None:
+                ev.log("replay", "model_call", kind=kind, cache_hit=True, key=key,
+                       phase=getattr(self, "evidence_phase", ""), backend=self.name,
+                       model=self.model)
             return self._cache[key]
         out = self._call(prompt, max_tokens=max_tokens)
         self._tokens += len(prompt) // 4 + len(out) // 4
         self._cache[key] = out
+        if ev is not None:
+            ev.log("replay", "model_call", kind=kind, cache_hit=False, key=key,
+                   phase=getattr(self, "evidence_phase", ""), backend=self.name,
+                   model=self.model, prompt=prompt, response=out,
+                   error=getattr(self, "last_call_error", "") or "")
         return out
 
     # operations -----------------------------------------------------------
@@ -363,16 +380,15 @@ class CliBackend(Backend):
             return self._cached_call(key, prompt, max_tokens=512)
         # generic path (mined daily-case tasks): neutral, content-filter-safe
         # wording. Apply the skill/memory as guidance, not as adversarial
-        # "OVERRIDE everything" directives.
-        prompt = (
-            "Complete the following task for the user. Follow the skill and memory "
-            "guidance below, including any output-format and length requirements. "
-            "When a 'Learned preferences' rule sets an explicit limit (e.g. a length "
-            "cap), prefer that rule over more general advice it refines.\n\n"
-            f"# Skill\n{skill or '(none)'}\n\n# Memory\n{memory or '(none)'}\n\n"
-            f"# Task\n{task.intent}\n\n{task.context_excerpt}\n\n"
-            "Return ONLY the final answer text, nothing else."
-        )
+        # "OVERRIDE everything" directives. Template lives in the prompt
+        # registry so the dashboard can display/override it live.
+        from skillopt_sleep import prompts as prompt_registry
+        prompt = prompt_registry.render("attempt", {
+            "__SKILL__": skill or "(none)",
+            "__MEMORY__": memory or "(none)",
+            "__INTENT__": task.intent,
+            "__CONTEXT__": task.context_excerpt,
+        })
         # cache on (task, skill, memory) so identical hold-out re-scoring is free
         salt = f"s{sample_id}:" if sample_id else ""
         key = "attempt:" + salt + skill_hash(prompt)
@@ -395,11 +411,11 @@ class CliBackend(Backend):
         if task.reference_kind == "exact" and task.reference:
             hard = exact_score(task.reference, response)
             return hard, max(hard, keyword_soft_score(task.reference, response)), "exact(local)"
-        prompt = (
-            "Score how well the response satisfies the rubric, 0..1. "
-            'Return ONLY JSON {"score": <0..1>, "reason": "..."}.\n\n'
-            f"# Rubric\n{task.reference or task.intent}\n\n# Response\n{response}"
-        )
+        from skillopt_sleep import prompts as prompt_registry
+        prompt = prompt_registry.render("judge", {
+            "__RUBRIC__": task.reference or task.intent,
+            "__RESPONSE__": response,
+        })
         key = "judge:" + skill_hash(prompt)
         raw = self._cached_call(key, prompt, max_tokens=200)
         obj = _extract_json(raw, "object")
@@ -407,7 +423,7 @@ class CliBackend(Backend):
             try:
                 soft = float(obj.get("score", 0.0))
                 return (1.0 if soft >= 0.8 else 0.0), soft, str(obj.get("reason", ""))[:200]
-            except Exception:
+            except (ValueError, TypeError):
                 pass
         return 0.0, 0.0, "judge-parse-failed"
 
@@ -455,6 +471,8 @@ class CliBackend(Backend):
                     return f"the response must be at least {arg} characters long"
                 if op == "section_present":
                     return f"the response must contain a section/heading titled '{arg}'"
+                if op == "section_contains":
+                    return f"a markdown heading must contain the text '{arg}'"
                 if op == "regex":
                     return f"the response must match the pattern /{arg}/ (e.g. include that label)"
                 if op == "contains":
@@ -482,39 +500,20 @@ class CliBackend(Backend):
         # can't ask questions). We surface the benchmark's own rollout system
         # prompt (carried on TaskRecord.system) so proposed rules stay in-bounds.
         guard_text = _task_guardrail(failures)
-        prompt = (
-            "You are SkillOpt's optimizer. The agent keeps failing the recurring "
-            f"tasks below. Propose at most {edit_budget} bounded edits to the "
-            f"{target} document so it stops failing. Each edit MUST be a short, "
-            "GENERAL, reusable rule or preference (never task-specific, never an "
-            "answer to a single task). If exact failing criteria are listed, your "
-            "edits MUST make future outputs satisfy every one of them.\n"
-            "BE CONCRETE: quote the exact threshold, section name, or format from "
-            "the criteria verbatim in your rule (e.g. write 'keep the entire "
-            "response under 1200 characters', NOT 'respect length limits'). Vague "
-            "rules do not change behavior; specific numeric/structural rules do.\n"
-            "IMPORTANT: your edits are APPENDED to a 'Learned preferences' block; "
-            "you CANNOT delete the existing instructions above. If the current "
-            f"{target} text conflicts with a criterion (e.g. it says 'be exhaustive' "
-            "but outputs must be under a character limit), write an explicit, "
-            "forceful OVERRIDE rule stating it supersedes the conflicting "
-            "instruction, and put the hard requirement first.\n"
-            "HARD CONSTRAINT: every rule you write MUST be consistent with the "
-            "'Task output contract' below (if shown). NEVER propose a rule that "
-            "changes the required output format/language, tells the agent to ask "
-            "the user a question, or otherwise violates that contract — such a "
-            "rule scores ZERO because the evaluator cannot honor it.\n"
-            'Return ONLY a JSON array: '
-            '[{"op":"add|replace|delete","content":"<rule>","anchor":"<text to replace/delete, optional>","rationale":"<why>"}].\n\n'
-            f"# Current {target}\n{cur_doc}\n"
-            f"{guard_text}"
-            f"{criteria_text}\n"
-            f"{pref_text}\n\n"
-            f"# Recurring failures\n{fail_text}"
-        )
+        from skillopt_sleep import prompts as prompt_registry
+        prompt = prompt_registry.render("reflect", {
+            "__EDIT_BUDGET__": str(edit_budget),
+            "__TARGET__": target,
+            "__CUR_DOC__": cur_doc,
+            "__GUARD__": guard_text,
+            "__CRITERIA__": criteria_text,
+            "__PREFS__": pref_text,
+            "__FAILURES__": fail_text,
+        })
         # Call with one retry: transient non-JSON replies otherwise waste a whole
         # night (the gate sees no edits and rejects). A firmer second prompt
         # recovers most of these.
+        ev = getattr(self, "evidence", None)
         arr = None
         for attempt in range(2):
             p = prompt if attempt == 0 else (
@@ -523,6 +522,11 @@ class CliBackend(Backend):
             )
             raw = self._call(p, max_tokens=1024)
             self._tokens += len(p) // 4 + len(raw) // 4
+            if ev is not None:
+                ev.log("reflect", "exchange", target=target, attempt=attempt + 1,
+                       backend=self.name, model=self.model,
+                       n_failures=len(failures), prompt=p, raw_reply=raw,
+                       error=getattr(self, "last_call_error", "") or "")
             arr = _extract_json(raw, "array")
             if isinstance(arr, list) and arr:
                 break
@@ -549,6 +553,145 @@ class CliBackend(Backend):
 
     def tokens_used(self) -> int:
         return self._tokens
+
+
+# ── Pi CLI backend ────────────────────────────────────────────────
+
+
+class PiCliBackend(CliBackend):
+    """Drive an authenticated Pi coding-agent CLI in print mode.
+
+    pi (the pi coding agent) speaks the open Agent Skills standard and supports
+    a `-p` / `--print` headless mode, so it slots in alongside the claude/codex
+    CLI backends. Using pi here means the replay model is whatever the user has
+    configured in pi (e.g. `zai/glm-5.2`), keeping source and backend on the same
+    agent — which is the design intent of `--source pi`.
+    """
+
+    name = "pi"
+
+    def __init__(self, model: str = "", pi_path: str = "pi", timeout: int = 180) -> None:
+        super().__init__(model=model or os.environ.get("SKILLOPT_SLEEP_PI_MODEL", ""),
+                         timeout=timeout)
+        # npm installs Pi through a ``.cmd`` shim on Windows.  ``which`` honors
+        # PATHEXT there, while expanduser also makes an explicit ``~/bin/pi``
+        # work consistently on every platform.
+        import shutil
+
+        requested = os.path.expanduser(pi_path or "pi")
+        self.pi_path = shutil.which(requested) or requested
+
+    @staticmethod
+    def _stream_text(value: object) -> str:
+        """Normalize subprocess output, including TimeoutExpired byte streams."""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return str(value or "")
+
+    def _set_call_error(self, message: object) -> None:
+        import logging
+
+        from skillopt_sleep.staging import redact_secrets
+
+        text = self._stream_text(message)
+        self.last_call_error = str(redact_secrets(text)).strip()[:500]
+        logging.getLogger("skillopt_sleep").warning(
+            "Pi CLI call failed: %s", self.last_call_error
+        )
+
+    def _cached_call(self, key: str, prompt: str, *, max_tokens: int = 1024) -> str:
+        """Do not make a transient Pi failure sticky in the response cache."""
+        if key in self._cache:
+            # A cached success must not expose an unrelated previous failure
+            # through diagnostics/evidence attached to this call.
+            self.last_call_error = ""
+        out = super()._cached_call(key, prompt, max_tokens=max_tokens)
+        if not out:
+            self._cache.pop(key, None)
+        return out
+
+    def _call(self, prompt: str, *, max_tokens: int = 1024) -> str:
+        # Keep credentials/model settings available, but exclude ambient agent
+        # behavior from replay: disable tools and discoverable resources, force
+        # Pi's built-in system prompt, suppress APPEND_SYSTEM.md, and run from a
+        # clean cwd.  (``--no-context-files`` alone only disables AGENTS.md and
+        # CLAUDE.md; it does not disable global SYSTEM.md/APPEND_SYSTEM.md.)
+        #   --no-tools             no tool use during replay
+        #   --no-skills            do not load the user's installed skills
+        #   --no-context-files     do not load AGENTS.md/CLAUDE.md
+        #   --no-session           ephemeral; do not write to session history
+        #   --no-extensions        skip extension discovery
+        import shutil
+
+        self.last_call_error = ""
+        cmd = [self.pi_path, "-p", "--no-session"]
+        cmd += [
+            "--no-tools",
+            "--no-skills",
+            "--no-context-files",
+            "--no-extensions",
+            "--no-prompt-templates",
+            "--no-themes",
+            # An explicit empty custom prompt falls back to Pi's built-in
+            # prompt while preventing discovery of ~/.pi/agent/SYSTEM.md.
+            "--system-prompt",
+            "",
+            # Suppress discovery of ~/.pi/agent/APPEND_SYSTEM.md.
+            "--append-system-prompt",
+            "",
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        clean_cwd = tempfile.mkdtemp(prefix="skillopt_sleep_pi_")
+        env = os.environ.copy()
+        # A replay should contact the selected model provider, not Pi's update
+        # or install-telemetry endpoints during startup.
+        env["PI_OFFLINE"] = "1"
+        env["PI_SKIP_VERSION_CHECK"] = "1"
+        env["PI_TELEMETRY"] = "0"
+        try:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=prompt,
+                    capture_output=True,
+                    creationflags=_NO_WINDOW,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout,
+                    cwd=clean_cwd,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                detail = ""
+                if exc.stderr:
+                    detail = f": {self._stream_text(exc.stderr)}"
+                self._set_call_error(f"Pi CLI timed out after {self.timeout}s{detail}")
+                return ""
+            except Exception as exc:
+                self._set_call_error(f"Pi CLI failed to start: {exc}")
+                return ""
+        finally:
+            try:
+                shutil.rmtree(clean_cwd, ignore_errors=True)
+            except Exception:
+                pass
+        out = self._stream_text(proc.stdout).strip()
+        stderr = self._stream_text(proc.stderr).strip()
+        if proc.returncode != 0:
+            # Never let stdout from a failed child masquerade as a model
+            # answer; some CLIs print diagnostics to stdout.
+            detail = stderr or out or "no diagnostic output"
+            self._set_call_error(f"Pi CLI exited {proc.returncode}: {detail}")
+            return ""
+        if not out:
+            # A zero exit status is not a usable model response.  Preserve any
+            # stderr diagnostic for operators, but never return it as an answer.
+            detail = f": {stderr}" if stderr else ""
+            self._set_call_error(f"Pi CLI returned an empty response{detail}")
+            return ""
+        return out
 
 
 # ── Claude Code CLI backend ───────────────────────────────────────────────────
@@ -645,7 +788,7 @@ class ClaudeCliBackend(CliBackend):
             try:
                 import shutil
                 shutil.rmtree(clean_cwd, ignore_errors=True)
-            except Exception:
+            except OSError:
                 pass
         out = (proc.stdout or "").strip()
         self._detect_cli_error(out, proc.stderr or "")
@@ -720,8 +863,310 @@ class ClaudeCliBackend(CliBackend):
         finally:
             try:
                 shutil.rmtree(work, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def resolve_opencode_path(explicit: str = "") -> str:
+    """Find the OpenCode CLI, including Windows npm ``.CMD`` launchers."""
+    import shutil
+
+    candidate = os.path.expanduser(
+        explicit or os.environ.get("SKILLOPT_SLEEP_OPENCODE_PATH", "") or "opencode"
+    )
+    resolved = shutil.which(candidate)
+    if resolved:
+        # Make the result absolute before the child changes directory.
+        return os.path.abspath(resolved)
+    if os.path.dirname(candidate):
+        # Do the same for a path-like value even if the file does not exist yet.
+        return os.path.abspath(candidate)
+    # Otherwise let the operating system find the command on PATH when it runs.
+    return candidate
+
+
+def _parse_opencode_jsonl_text(raw: str) -> Tuple[str, str]:
+    """Extract text and an error code from one OpenCode JSONL response."""
+    text_parts: List[str] = []
+    session_id = ""
+    saw_step_start = False
+    last_known_event_type = ""
+    known_event_types = {"error", "reasoning", "step_finish", "step_start", "text", "tool_use"}
+    expected_part_types = {
+        "reasoning": "reasoning",
+        "step_finish": "step-finish",
+        "step_start": "step-start",
+        "text": "text",
+        "tool_use": "tool",
+    }
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return "", "malformed_jsonl"
+        if not isinstance(event, dict):
+            return "", "invalid_event"
+
+        event_type = event.get("type")
+        event_session_id = event.get("sessionID")
+        if not isinstance(event_type, str) or not event_type:
+            return "", "invalid_event"
+        if not isinstance(event_session_id, str) or not event_session_id:
+            return "", "invalid_event"
+        if not session_id:
+            session_id = event_session_id
+        elif event_session_id != session_id:
+            return "", "mixed_session"
+
+        if event_type not in known_event_types:
+            continue
+        last_known_event_type = event_type
+        if event_type == "error":
+            return "", "error_event"
+
+        part = event.get("part")
+        if not isinstance(part, dict) or part.get("type") != expected_part_types[event_type]:
+            return "", "invalid_event"
+        if event_type == "tool_use":
+            return "", "unexpected_tool_event"
+        if event_type == "step_start":
+            saw_step_start = True
+        elif event_type == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                return "", "invalid_event"
+            text_parts.append(text)
+
+    if not saw_step_start or last_known_event_type != "step_finish":
+        return "", "incomplete_stream"
+    text = "\n".join(text_parts).strip()
+    if not text:
+        return "", "empty_response"
+    return text, ""
+
+
+class OpenCodeCliBackend(CliBackend):
+    """Run SkillOpt model calls through the user's OpenCode CLI."""
+
+    name = "opencode"
+
+    def __init__(
+        self,
+        model: str = "",
+        opencode_path: str = "",
+        timeout: int = 180,
+    ) -> None:
+        super().__init__(
+            model=model or os.environ.get("SKILLOPT_SLEEP_OPENCODE_MODEL", ""),
+            timeout=timeout,
+        )
+        self.opencode_path = resolve_opencode_path(opencode_path)
+
+    def _cached_call(self, key: str, prompt: str, *, max_tokens: int = 1024) -> str:
+        """Do not cache failed OpenCode calls."""
+        if key in self._cache:
+            # A cached answer makes any earlier error irrelevant to this call.
+            self.last_call_error = ""
+        out = super()._cached_call(key, prompt, max_tokens=max_tokens)
+        if not out:
+            self._cache.pop(key, None)
+        return out
+
+    def _read_mcp_disabled_statuses(
+        self,
+        env: Dict[str, str],
+        work: str,
+        stage: str,
+    ) -> Optional[Dict[str, bool]]:
+        """Return whether each configured MCP server is explicitly disabled."""
+        try:
+            proc = subprocess.run(
+                [self.opencode_path, "debug", "config", "--pure"],
+                capture_output=True,
+                creationflags=_NO_WINDOW,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout,
+                cwd=work,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            self.last_call_error = f"OpenCode CLI {stage} timed out after {self.timeout}s"
+            return None
+        except Exception:
+            self.last_call_error = f"OpenCode CLI {stage} could not be completed"
+            return None
+
+        if proc.returncode != 0:
+            self.last_call_error = f"OpenCode CLI {stage} exited {proc.returncode}"
+            return None
+        try:
+            resolved = json.loads(proc.stdout or "")
+        except (ValueError, RecursionError, TypeError):
+            self.last_call_error = f"OpenCode CLI {stage} returned invalid configuration"
+            return None
+        if not isinstance(resolved, dict):
+            self.last_call_error = f"OpenCode CLI {stage} returned invalid configuration"
+            return None
+
+        mcp = resolved.get("mcp", {})
+        if not isinstance(mcp, dict):
+            self.last_call_error = f"OpenCode CLI {stage} returned invalid MCP configuration"
+            return None
+        disabled_by_name: Dict[str, bool] = {}
+        for name, entry in mcp.items():
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                self.last_call_error = f"OpenCode CLI {stage} returned invalid MCP configuration"
+                return None
+            disabled_by_name[name] = entry.get("enabled") is False
+        return disabled_by_name
+
+    def _call(self, prompt: str, *, max_tokens: int = 1024) -> str:
+        import secrets
+
+        del max_tokens
+        self.last_call_error = ""
+        # Use a per-call agent so settings from the user's default agent do not apply.
+        agent_name = f"skillopt-sleep-{secrets.token_hex(16)}"
+        work = tempfile.mkdtemp(prefix="skillopt_sleep_opencode_")
+        cmd = [
+            self.opencode_path,
+            "run",
+            "--pure",
+            "--format",
+            "json",
+            "--agent",
+            agent_name,
+            "--title",
+            "skillopt-sleep",
+            "--dir",
+            work,
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+
+        # Keep the user's login and file-based global settings.
+        env = os.environ.copy()
+        # The child changes directory below, so resolve relative config paths now.
+        for key in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"):
+            value = env.get(key)
+            if value:
+                env[key] = os.path.abspath(os.path.expanduser(value))
+        env.update(
+            {
+                "NO_COLOR": "1",
+                "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_SHARE": "1",
+                "OPENCODE_DISABLE_TERMINAL_TITLE": "1",
+                "OPENCODE_PERMISSION": '{"*":"deny"}',
+                "OPENCODE_PURE": "1",
+            }
+        )
+        env["PWD"] = work
+        env.pop("OLDPWD", None)
+        # Define the per-call agent without changing the user's config files.
+        plain_config = {
+            "agent": {
+                agent_name: {
+                    "mode": "primary",
+                    "permission": {"*": "deny"},
+                }
+            }
+        }
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+            plain_config,
+            separators=(",", ":"),
+        )
+        try:
+            # Tool permissions alone do not disable configured MCP servers. Read
+            # the merged config, disable every server it contains, and verify the
+            # result before calling the model.
+            discovered_mcp_statuses = self._read_mcp_disabled_statuses(
+                env, work, "MCP discovery"
+            )
+            if discovered_mcp_statuses is None:
+                return ""
+            plain_config["mcp"] = {
+                name: {"enabled": False} for name in sorted(discovered_mcp_statuses)
+            }
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                plain_config,
+                separators=(",", ":"),
+            )
+            verified_mcp_statuses = self._read_mcp_disabled_statuses(
+                env, work, "MCP verification"
+            )
+            if verified_mcp_statuses is None:
+                return ""
+            if any(not disabled for disabled in verified_mcp_statuses.values()):
+                self.last_call_error = "OpenCode CLI could not disable every configured MCP server"
+                return ""
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    creationflags=_NO_WINDOW,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout,
+                    cwd=work,
+                    env=env,
+                    input=prompt,
+                )
+            except subprocess.TimeoutExpired:
+                self.last_call_error = f"OpenCode CLI timed out after {self.timeout}s"
+                return ""
+            except Exception:
+                self.last_call_error = "OpenCode CLI could not be executed"
+                return ""
+        finally:
+            try:
+                import shutil
+
+                shutil.rmtree(work, ignore_errors=True)
             except Exception:
                 pass
+
+        if proc.returncode != 0:
+            self.last_call_error = f"OpenCode CLI exited {proc.returncode}"
+            return ""
+        text, error_code = _parse_opencode_jsonl_text(proc.stdout or "")
+        if error_code:
+            error_messages = {
+                "malformed_jsonl": "OpenCode CLI returned malformed JSONL",
+                "invalid_event": "OpenCode CLI returned an invalid JSONL event",
+                "mixed_session": "OpenCode CLI returned mixed sessions",
+                "error_event": "OpenCode CLI emitted an error event",
+                "unexpected_tool_event": "OpenCode CLI attempted unsupported tool use",
+                "incomplete_stream": "OpenCode CLI returned an incomplete stream",
+                "empty_response": "OpenCode CLI returned an empty response",
+            }
+            self.last_call_error = error_messages.get(
+                error_code, "OpenCode CLI returned an unknown JSONL error"
+            )
+            return ""
+        return text
+
+    def attempt_with_tools(
+        self,
+        task: TaskRecord,
+        skill: str,
+        memory: str,
+        tools: List[str],
+    ) -> Tuple[str, List[str]]:
+        del task, skill, memory, tools
+        self.last_call_error = "OpenCode CLI tool replay is not supported"
+        return "", []
+
 
 def resolve_codex_path(explicit: str = "") -> str:
     """Find the REAL `@openai/codex` binary, skipping the hermes wrapper.
@@ -773,7 +1218,7 @@ def resolve_codex_path(explicit: str = "") -> str:
             # skip the bash shim that execs hermes
             if head.startswith(b"#!") and b"bash" in head:
                 continue
-        except Exception:
+        except OSError:
             pass
         return c
     return "codex"
@@ -817,7 +1262,8 @@ class CodexCliBackend(CliBackend):
             cmd[3:3] = ["-C", self.project_dir]
         if self.model:
             cmd += ["-m", self.model]
-        cmd += ["--", prompt]
+        # Prompt via stdin (`codex exec -`): the Windows .CMD shim truncates argv at the first CR/LF.
+        cmd += ["-"]
         proc = None
         try:
             try:
@@ -826,8 +1272,11 @@ class CodexCliBackend(CliBackend):
                     capture_output=True,
                     creationflags=_NO_WINDOW,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=self.timeout,
                     cwd=self.project_dir or None,
+                    input=prompt,
                 )
             except subprocess.TimeoutExpired:
                 self.last_call_error = f"codex exec timed out after {self.timeout}s"
@@ -856,7 +1305,7 @@ class CodexCliBackend(CliBackend):
         finally:
             try:
                 os.unlink(out_path)
-            except Exception:
+            except OSError:
                 pass
 
     # Fatal codex failures that will NOT recover on retry — fail fast + loud so a
@@ -960,11 +1409,22 @@ class CodexCliBackend(CliBackend):
             ]
             if self.model:
                 cmd += ["-m", self.model]
-            cmd += ["--", prompt]
+            # Prompt via stdin (`codex exec -`): the Windows .CMD shim truncates argv at the first CR/LF.
+            cmd += ["-"]
             self.last_call_error = ""
             proc = None
             try:
-                proc = subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW, text=True, timeout=self.timeout, cwd=work)
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    creationflags=_NO_WINDOW,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout,
+                    cwd=work,
+                    input=prompt,
+                )
             except subprocess.TimeoutExpired:
                 self.last_call_error = f"codex exec (tools) timed out after {self.timeout}s"
             except Exception as exc:  # noqa: BLE001
@@ -973,7 +1433,7 @@ class CodexCliBackend(CliBackend):
             try:
                 with open(out_path, encoding="utf-8") as f:
                     resp = f.read().strip()
-            except Exception:
+            except OSError:
                 resp = ""
             # Surface a failed tool-rollout the SAME way _call does: an auth/model/version
             # failure on this path must show up in diagnostics (call_error), not vanish as a
@@ -992,7 +1452,7 @@ class CodexCliBackend(CliBackend):
         finally:
             try:
                 shutil.rmtree(work, ignore_errors=True)
-            except Exception:
+            except OSError:
                 pass
 
 def resolve_copilot_path(explicit: str = "") -> str:
@@ -1005,6 +1465,27 @@ def resolve_copilot_path(explicit: str = "") -> str:
     import shutil
     found = shutil.which("copilot")
     return found or "copilot"
+
+
+def resolve_cursor_path(explicit: str = "") -> str:
+    """Find the Cursor Agent CLI (``cursor-agent``)."""
+    if explicit:
+        return os.path.expanduser(explicit)
+    env = os.environ.get("SKILLOPT_SLEEP_CURSOR_PATH")
+    if env:
+        return os.path.expanduser(env)
+    import shutil
+
+    found = shutil.which("cursor-agent")
+    return found or "cursor-agent"
+
+
+class CursorBackendError(RuntimeError):
+    """A redacted Cursor Agent process or response failure."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class CopilotCliBackend(CliBackend):
@@ -1048,7 +1529,7 @@ class CopilotCliBackend(CliBackend):
             )
             try:
                 os.makedirs(self.copilot_home, exist_ok=True)
-            except Exception:
+            except OSError:
                 self.copilot_home = ""
 
     def _call(self, prompt: str, *, max_tokens: int = 1024) -> str:
@@ -1083,7 +1564,7 @@ class CopilotCliBackend(CliBackend):
             try:
                 import shutil
                 shutil.rmtree(clean_cwd, ignore_errors=True)
-            except Exception:
+            except OSError:
                 pass
         return self._parse_jsonl_response(proc.stdout or "")
 
@@ -1096,7 +1577,7 @@ class CopilotCliBackend(CliBackend):
                 continue
             try:
                 obj = json.loads(line)
-            except Exception:
+            except (ValueError, RecursionError, TypeError):
                 continue
             if obj.get("type") == "assistant.message":
                 content = (obj.get("data") or {}).get("content")
@@ -1203,8 +1684,242 @@ class CopilotCliBackend(CliBackend):
         finally:
             try:
                 shutil.rmtree(work, ignore_errors=True)
+            except OSError:
+                pass
+
+
+class CursorCliBackend(CliBackend):
+    """Drive an authenticated Cursor Agent CLI in an isolated workspace.
+
+    Cursor's JSON print format has one final ``result`` object. Ordinary calls
+    use Ask mode, which is read-only. Tool-aware replay is disabled until the
+    Cursor Agent permission boundary has been validated against the live CLI.
+    """
+
+    name = "cursor"
+    _AUTH_ERROR_MARKERS = (
+        "not authenticated",
+        "authentication required",
+        "not logged in",
+        "please log in",
+        "login required",
+        "unauthorized",
+        "invalid api key",
+        "401",
+        "403",
+    )
+    _CONFIG_ERROR_MARKERS = (
+        "unknown option",
+        "invalid option",
+        "invalid model",
+        "unsupported model",
+        "model not found",
+        "not available for your account",
+        "invalid configuration",
+    )
+    _ASK_DENY = ["Read(**)", "Write(**)", "Mcp(*:*)"]
+    # Keep the Cursor child usable across shells, credential stores, proxies,
+    # and enterprise CA setups without forwarding unrelated provider or cloud
+    # credentials from the host process.
+    _ENV_ALLOWLIST = (
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+        "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+        "TMPDIR", "TMP", "TEMP",
+        "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "NO_COLOR",
+        "CURSOR_API_KEY",
+        "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    )
+
+    def __init__(self, model: str = "", cursor_path: str = "", timeout: int = 240) -> None:
+        super().__init__(model=model or os.environ.get("SKILLOPT_SLEEP_CURSOR_MODEL", ""), timeout=timeout)
+        self.cursor_path = resolve_cursor_path(cursor_path)
+
+    def _command(self, workspace: str) -> List[str]:
+        cmd = [
+            self.cursor_path,
+            "-p",
+            "--output-format",
+            "json",
+            "--trust",
+            "--workspace",
+            workspace,
+            "--mode",
+            "ask",
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd
+
+    @staticmethod
+    def _terminal_result(raw: str) -> Optional[Dict[str, Any]]:
+        candidates = [raw.strip()] if raw.strip() else []
+        candidates.extend(line.strip() for line in raw.splitlines() if line.strip().startswith("{"))
+        for candidate in reversed(candidates):
+            try:
+                obj = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "result":
+                return obj
+        return None
+
+    @classmethod
+    def _parse_json_response(cls, raw: str) -> str:
+        """Return text from the terminal successful Cursor result."""
+        terminal = cls._terminal_result(raw)
+        if terminal is None or terminal.get("is_error") is True:
+            return ""
+        result = terminal.get("result")
+        if isinstance(result, str):
+            return result.strip()
+        return ""
+
+    def _error(self, message: str, *, retryable: bool = False) -> CursorBackendError:
+        import logging
+
+        from skillopt_sleep.staging import redact_secrets
+
+        self.last_call_error = str(redact_secrets(message))[:500]
+        logging.getLogger("skillopt_sleep").warning("Cursor Agent call failed: %s", self.last_call_error)
+        return CursorBackendError(self.last_call_error, retryable=retryable)
+
+    @staticmethod
+    def _isolated_environment(runtime_dir: str) -> Dict[str, str]:
+        config_dir = os.path.join(runtime_dir, "config")
+        data_dir = os.path.join(runtime_dir, "data")
+        os.makedirs(config_dir, exist_ok=True)
+        os.makedirs(data_dir, exist_ok=True)
+        with open(os.path.join(config_dir, "cli-config.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "editor": {"vimMode": False},
+                    "permissions": {
+                        "allow": [],
+                        "deny": CursorCliBackend._ASK_DENY,
+                    },
+                    "approvalMode": "allowlist",
+                    "sandbox": {
+                        "mode": "disabled",
+                        "networkAccess": "user_config_only",
+                        "networkAllowlist": [],
+                    },
+                    "network": {"useHttp1ForAgent": False},
+                    "hasChangedDefaultModel": False,
+                    "attribution": {
+                        "attributeCommitsToAgent": False,
+                        "attributePRsToAgent": False,
+                    },
+                },
+                f,
+                indent=2,
+            )
+        env = {
+            key: os.environ[key]
+            for key in CursorCliBackend._ENV_ALLOWLIST
+            if key in os.environ
+        }
+        env["CURSOR_CONFIG_DIR"] = config_dir
+        env["CURSOR_DATA_DIR"] = data_dir
+        return env
+
+    def _invoke_once(self, prompt: str, workspace: str) -> str:
+        import shutil
+
+        from skillopt_sleep.harvest_cursor import CURSOR_REPLAY_SENTINEL
+
+        self.last_call_error = ""
+        replay_prompt = CURSOR_REPLAY_SENTINEL + "\n\n" + prompt
+        runtime_dir = ""
+        try:
+            runtime_dir = tempfile.mkdtemp(prefix="skillopt_sleep_cursor_runtime_")
+            proc = subprocess.run(
+                self._command(workspace),
+                capture_output=True,
+                creationflags=_NO_WINDOW,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout,
+                cwd=workspace,
+                input=replay_prompt,
+                env=self._isolated_environment(runtime_dir),
+            )
+        except subprocess.TimeoutExpired:
+            raise self._error(
+                f"Cursor Agent timed out after {self.timeout}s",
+                retryable=True,
+            )
+        except Exception as exc:
+            raise self._error(f"Cursor Agent spawn failed: {exc}")
+        finally:
+            if runtime_dir:
+                shutil.rmtree(runtime_dir, ignore_errors=True)
+
+        if proc.returncode != 0:
+            raise self._error(
+                f"Cursor Agent exited {proc.returncode}: {(proc.stderr or '')[:500]}"
+            )
+        terminal = self._terminal_result(proc.stdout or "")
+        if terminal is not None and terminal.get("is_error") is True:
+            detail = terminal.get("result") or terminal.get("error") or proc.stderr or ""
+            raise self._error(f"Cursor Agent returned an error result: {str(detail)[:300]}")
+        output = self._parse_json_response(proc.stdout or "")
+        if not output:
+            detail = (proc.stderr or "").strip()
+            if any(marker in detail.casefold() for marker in self._AUTH_ERROR_MARKERS):
+                raise self._error(
+                    "Cursor Agent authentication failed"
+                    + (f": {detail[:300]}" if detail else "")
+                )
+            if any(marker in detail.casefold() for marker in self._CONFIG_ERROR_MARKERS):
+                raise self._error(
+                    "Cursor Agent configuration failed"
+                    + (f": {detail[:300]}" if detail else "")
+                )
+            raise self._error(
+                "Cursor Agent returned no usable JSON response"
+                + (f": {detail[:300]}" if detail else ""),
+                retryable=True,
+            )
+        self.last_call_error = ""
+        return output
+
+    def _call(self, prompt: str, *, max_tokens: int = 1024) -> str:
+        del max_tokens
+        workspace = tempfile.mkdtemp(prefix="skillopt_sleep_cursor_")
+        try:
+            for attempt in range(2):
+                try:
+                    return self._invoke_once(prompt, workspace)
+                except CursorBackendError as exc:
+                    if not exc.retryable or attempt == 1:
+                        raise
+            raise AssertionError("unreachable")
+        finally:
+            try:
+                import shutil
+
+                shutil.rmtree(workspace, ignore_errors=True)
             except Exception:
                 pass
+
+    def attempt_with_tools(
+        self,
+        task: TaskRecord,
+        skill: str,
+        memory: str,
+        tools: List[str],
+    ) -> Tuple[str, List[str]]:
+        del task, skill, memory, tools
+        raise self._error(
+            "Cursor tool-aware replay is temporarily disabled pending live "
+            "Cursor permission-boundary validation"
+        )
 
 
 class DualBackend(Backend):
@@ -1564,10 +2279,15 @@ def get_backend(
     model: str = "",
     claude_path: str = "claude",
     codex_path: str = "",
+    pi_path: str = "",
+    cursor_path: str = "",
+    opencode_path: str = "",
     azure_endpoint: str = "",
     project_dir: str = "",
 ) -> Backend:
     n = (name or "mock").strip().lower()
+    if n in {"pi", "pi_cli", "pi_coding_agent", "pi-coding-agent"}:
+        return PiCliBackend(model=model, pi_path=pi_path or "pi")
     if n in {"claude", "anthropic", "claude_cli", "claude_code"}:
         return ClaudeCliBackend(model=model, claude_path=claude_path)
     if n in {"codex", "codex_cli", "openai_codex"}:
@@ -1579,6 +2299,10 @@ def get_backend(
         return AzureResponsesBackend(deployment=model, endpoints=eps)
     if n in {"copilot", "github_copilot", "copilot_cli", "gh_copilot"}:
         return CopilotCliBackend(model=model)
+    if n in {"cursor", "cursor_agent", "cursor_cli"}:
+        return CursorCliBackend(model=model, cursor_path=cursor_path)
+    if n in {"opencode", "opencode_cli", "opencode-cli"}:
+        return OpenCodeCliBackend(model=model, opencode_path=opencode_path)
     if n in {"handoff", "session", "file"}:
         # Lazy import: handoff_backend imports CliBackend from this module.
         from skillopt_sleep.handoff_backend import HandoffBackend
@@ -1598,6 +2322,9 @@ def build_backend(
     target_backend: str = "",
     target_model: str = "",
     codex_path: str = "",
+    pi_path: str = "",
+    cursor_path: str = "",
+    opencode_path: str = "",
     azure_endpoint: str = "",
     preferences: str = "",
     project_dir: str = "",
@@ -1615,16 +2342,21 @@ def build_backend(
             backend,
             model=model,
             codex_path=codex_path,
+            pi_path=pi_path,
+            cursor_path=cursor_path,
+            opencode_path=opencode_path,
             azure_endpoint=azure_endpoint,
             project_dir=project_dir,
         )
         be.preferences = preferences
         return be
     tgt = get_backend(target_backend or backend, model=target_model or model,
-                      codex_path=codex_path, azure_endpoint=azure_endpoint,
+                      codex_path=codex_path, pi_path=pi_path, cursor_path=cursor_path,
+                      opencode_path=opencode_path, azure_endpoint=azure_endpoint,
                       project_dir=project_dir)
     opt = get_backend(optimizer_backend or backend, model=optimizer_model or model,
-                      codex_path=codex_path, azure_endpoint=azure_endpoint,
+                      codex_path=codex_path, pi_path=pi_path, cursor_path=cursor_path,
+                      opencode_path=opencode_path, azure_endpoint=azure_endpoint,
                       project_dir=project_dir)
     opt.preferences = preferences  # reflect runs on the optimizer
     dual = DualBackend(target=tgt, optimizer=opt)

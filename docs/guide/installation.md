@@ -26,9 +26,10 @@ checkout for those files.
 !!! important "PyPI versus `main`"
     These docs track the latest `main`. The current PyPI release is `0.2.0`.
     The generic research `openai_compatible` backend, SkillOpt-Sleep handoff,
-    Sleep support for non-Azure OpenAI-compatible endpoints, and the Sleep
-    `--preferences` flag landed after that release and require a source install
-    from `main` until the next release.
+    Sleep support for non-Azure OpenAI-compatible endpoints, the Sleep
+    `--preferences` flag, Cursor source/backend/plugin support, and Pi
+    source/backend support landed after that release and require a source
+    install from `main` until the next release.
 
 ### Source checkout
 
@@ -61,6 +62,19 @@ Install extras for specific benchmarks or backends:
     `claude_chat` backend launches `claude -p`, so install and authenticate the
     Claude Code CLI separately. The SDK extra is only needed when selecting an
     SDK-backed Claude Code exec path.
+
+=== "Pi coding-agent CLI (optional)"
+
+    ```bash
+    npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+    ```
+
+    Install and authenticate the [Pi coding-agent CLI](https://github.com/earendil-works/pi)
+    only when using SkillOpt-Sleep with `--backend pi`. Harvesting local Pi
+    transcripts with `--source pi` does not require the CLI or provider
+    authentication. By default, the source reads below
+    `~/.pi/agent/sessions`; `--pi-home` selects the parent directory that
+    contains `agent/sessions`.
 
 === "Qwen (Local)"
 
@@ -127,6 +141,13 @@ The research `claude_chat` backend is a Claude Code CLI adapter, not a direct
 Anthropic API client. Install and authenticate `claude`, and set
 `CLAUDE_CLI_BIN` only if the executable is not available as `claude` on
 `PATH`. `ANTHROPIC_API_KEY` is one authentication option the CLI may consume.
+
+The SkillOpt-Sleep `cursor` backend similarly requires a separately installed
+and authenticated `cursor-agent`; harvesting with `--source cursor` alone does
+not. Set `SKILLOPT_SLEEP_CURSOR_PATH` when the executable is not on `PATH`, and
+`SKILLOPT_SLEEP_CURSOR_MODEL` to override its model. Cursor plugin installation
+and the explicit project skill target are documented in the
+[Cursor integration guide](https://github.com/microsoft/SkillOpt/blob/main/plugins/cursor/README.md).
 
 OpenAI-compatible servers have three distinct entry points:
 
